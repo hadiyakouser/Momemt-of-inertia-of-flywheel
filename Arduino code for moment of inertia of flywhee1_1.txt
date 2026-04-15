@@ -1,0 +1,359 @@
+#include "Arduino_LED_Matrix.h"
+ArduinoLEDMatrix matrix;
+
+const int hallPin = 2;
+const int NUM_ROTATIONS = 8;
+
+// ── ISR variables ──────────────────────────────────────────────────
+volatile int rotCount = 0;
+volatile unsigned long lastPulse = 0;
+volatile bool newPulse = false;
+
+// ── State machine ──────────────────────────────────────────────────
+enum State {
+  S_ENTER_AXLE_DIA,
+  S_ENTER_CIRCUM,
+  S_ENTER_MASSES,
+  S_TRIAL_PROMPT,
+  S_TRIAL_RUNNING,
+  S_COMPUTE
+};
+State state = S_ENTER_AXLE_DIA;
+int massInputIdx = 0;
+
+// ── Data ───────────────────────────────────────────────────────────
+float r_axle  = 0;
+float R_wheel = 0;
+float mass[3]       = {0, 0, 0};
+float t_run[3][2]   = {{0,0},{0,0},{0,0}};
+float t_mean[3]     = {0, 0, 0};
+float alpha[3]      = {0, 0, 0};
+
+int trialIdx = 0;
+int runIdx   = 0;
+unsigned long startTime = 0;
+
+// ── Non-blocking serial input ──────────────────────────────────────
+String inputBuffer = "";
+bool   inputReady  = false;
+
+void readSerialLine() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      inputBuffer.trim();
+      if (inputBuffer.length() > 0) inputReady = true;
+    } else {
+      inputBuffer += c;
+    }
+  }
+}
+
+float bufferToFloat() {
+  float v = inputBuffer.toFloat();
+  inputBuffer = "";
+  inputReady  = false;
+  return v;
+}
+
+// ── LED display ────────────────────────────────────────────────────
+void drawCount(int num) {
+  byte frame[8][12] = {};
+  byte digits[10][8] = {
+    {0x3C,0x42,0x46,0x4A,0x52,0x62,0x3C,0x00},
+    {0x08,0x18,0x08,0x08,0x08,0x08,0x3E,0x00},
+    {0x3C,0x42,0x02,0x0C,0x30,0x40,0x7E,0x00},
+    {0x3C,0x42,0x02,0x1C,0x02,0x42,0x3C,0x00},
+    {0x0C,0x14,0x24,0x44,0x7E,0x04,0x04,0x00},
+    {0x7E,0x40,0x7C,0x02,0x02,0x42,0x3C,0x00},
+    {0x3C,0x40,0x7C,0x42,0x42,0x42,0x3C,0x00},
+    {0x7E,0x04,0x04,0x08,0x10,0x10,0x10,0x00},
+    {0x3C,0x42,0x42,0x3C,0x42,0x42,0x3C,0x00},
+    {0x3C,0x42,0x42,0x3E,0x02,0x04,0x38,0x00},
+  };
+  int tens  = (num / 10) % 10;
+  int units = num % 10;
+  for (int row = 0; row < 8; row++) {
+    byte s = digits[tens][row];
+    for (int b = 0; b < 6; b++)
+      if (s & (0x80 >> b)) frame[row][b] = 1;
+    s = digits[units][row];
+    for (int b = 0; b < 6; b++)
+      if (s & (0x80 >> b)) frame[row][6 + b] = 1;
+  }
+  matrix.renderBitmap(frame, 8, 12);
+}
+
+// ── ISR ────────────────────────────────────────────────────────────
+void onPulse() {
+  unsigned long now = millis();
+  if (now - lastPulse < 80) return;
+  lastPulse = now;
+  rotCount++;
+  newPulse = true;
+}
+
+void divider()    { Serial.println("----------------------------------------------"); }
+void bigDivider() { Serial.println("=============================================="); }
+
+// ── Setup ──────────────────────────────────────────────────────────
+void setup() {
+  Serial.begin(9600);
+  delay(2000);
+
+  pinMode(hallPin, INPUT_PULLUP);
+  matrix.begin();
+  attachInterrupt(digitalPinToInterrupt(hallPin), onPulse, FALLING);
+  drawCount(0);
+
+  bigDivider();
+  Serial.println("   MOMENT OF INERTIA OF FLYWHEEL");
+  Serial.println("   3-Trial Experiment");
+  bigDivider();
+  Serial.println("Serial Monitor: 9600 baud | Both NL & CR");
+  bigDivider();
+  Serial.println();
+  Serial.print("Axle DIAMETER d (cm): ");
+}
+
+// ── Loop ───────────────────────────────────────────────────────────
+void loop() {
+  readSerialLine();
+
+  // ── Axle diameter ──────────────────────────────────────────────
+  if (state == S_ENTER_AXLE_DIA && inputReady) {
+    float d_cm = bufferToFloat();
+    r_axle = (d_cm / 2.0) * 0.01;
+    Serial.println(d_cm, 3);
+    Serial.print("  >> r = "); Serial.print(r_axle * 100, 4); Serial.println(" cm");
+    Serial.println();
+    Serial.print("Flywheel CIRCUMFERENCE C (cm): ");
+    state = S_ENTER_CIRCUM;
+  }
+
+  // ── Circumference ──────────────────────────────────────────────
+  else if (state == S_ENTER_CIRCUM && inputReady) {
+    float c_cm = bufferToFloat();
+    R_wheel = (c_cm * 0.01) / (2.0 * PI);
+    Serial.println(c_cm, 3);
+    Serial.print("  >> R = "); Serial.print(R_wheel * 100, 4); Serial.println(" cm");
+    Serial.println();
+    Serial.println("Enter 3 masses (scale pan + weights)");
+    Serial.println("NOTE: m1 < m2 < m3 — heavier each time");
+    Serial.println();
+    Serial.print("Mass m1 (grams): ");
+    massInputIdx = 0;
+    state = S_ENTER_MASSES;
+  }
+
+  // ── Masses ─────────────────────────────────────────────────────
+  else if (state == S_ENTER_MASSES && inputReady) {
+    float m_g = bufferToFloat();
+    float m_kg = m_g * 0.001;
+
+    if (massInputIdx > 0 && m_kg <= mass[massInputIdx - 1]) {
+      Serial.print("  !! m"); Serial.print(massInputIdx + 1);
+      Serial.println(" must be GREATER than previous. Try again:");
+      Serial.print("Mass m"); Serial.print(massInputIdx + 1); Serial.print(" (grams): ");
+    } else {
+      mass[massInputIdx] = m_kg;
+      Serial.println(m_g, 1);
+      Serial.print("  >> m"); Serial.print(massInputIdx + 1);
+      Serial.print(" = "); Serial.print(m_g, 1); Serial.println(" g stored");
+      massInputIdx++;
+
+      if (massInputIdx < 3) {
+        Serial.print("Mass m"); Serial.print(massInputIdx + 1); Serial.print(" (grams): ");
+      } else {
+        Serial.println();
+        bigDivider();
+        Serial.println("All masses stored. Starting trials...");
+        Serial.println("Larger mass = faster spin = larger alpha");
+        bigDivider();
+        trialIdx = 0;
+        runIdx   = 0;
+        state = S_TRIAL_PROMPT;
+      }
+    }
+  }
+
+  // ── Trial prompt ───────────────────────────────────────────────
+  else if (state == S_TRIAL_PROMPT) {
+    Serial.println();
+    divider();
+    Serial.print("TRIAL "); Serial.print(trialIdx + 1);
+    Serial.print(" of 3  |  m"); Serial.print(trialIdx + 1);
+    Serial.print(" = "); Serial.print(mass[trialIdx] * 1000, 1);
+    Serial.print(" g  |  Run "); Serial.print(runIdx + 1);
+    Serial.println(" of 2");
+    divider();
+    Serial.println("1. Wind thread on axle");
+    Serial.println("2. Align mark with pointer");
+    Serial.println("3. Type 1 then ENTER to start");
+    Serial.print("--> ");
+    state = S_TRIAL_RUNNING;
+  }
+
+  // ── Trial running ──────────────────────────────────────────────
+  else if (state == S_TRIAL_RUNNING) {
+
+    // GO signal
+    if (inputReady && startTime == 0) {
+      bufferToFloat();
+      noInterrupts();
+      rotCount = 0;
+      newPulse = false;
+      interrupts();
+      startTime = millis();
+      Serial.println("GO! Release flywheel -->");
+      Serial.print("Rotations: ");
+    }
+
+    // count pulses
+    if (startTime > 0 && newPulse) {
+      newPulse = false;
+      noInterrupts();
+      int rc = rotCount;
+      interrupts();
+
+      drawCount(rc);
+      Serial.print(rc); Serial.print(" ");
+
+      if (rc >= NUM_ROTATIONS) {
+        float elapsed = (millis() - startTime) / 1000.0;
+        t_run[trialIdx][runIdx] = elapsed;
+        startTime = 0;
+
+        Serial.println();
+        Serial.print("  >> t = "); Serial.print(elapsed, 3); Serial.println(" s");
+
+        runIdx++;
+        if (runIdx < 2) {
+          state = S_TRIAL_PROMPT;
+        } else {
+          runIdx = 0;
+          t_mean[trialIdx] = (t_run[trialIdx][0] + t_run[trialIdx][1]) / 2.0;
+
+          // ── alpha = 4*pi*n / t^2  ──────────────────────────
+          // Larger mass → shorter time → larger alpha  ✓
+          alpha[trialIdx] = (4.0 * PI * NUM_ROTATIONS)
+                            / (t_mean[trialIdx] * t_mean[trialIdx]);
+
+          Serial.println();
+          Serial.print("  t1     = "); Serial.print(t_run[trialIdx][0], 3); Serial.println(" s");
+          Serial.print("  t2     = "); Serial.print(t_run[trialIdx][1], 3); Serial.println(" s");
+          Serial.print("  t_mean = "); Serial.print(t_mean[trialIdx],   3); Serial.println(" s");
+          Serial.print("  alpha"); Serial.print(trialIdx + 1);
+          Serial.print("  = "); Serial.print(alpha[trialIdx], 5);
+          Serial.println(" rad/s^2");
+
+          // ── Sanity check: warn if alpha not increasing ─────
+          if (trialIdx > 0 && alpha[trialIdx] <= alpha[trialIdx - 1]) {
+            Serial.println();
+            Serial.println("  !! WARNING: alpha did NOT increase with mass.");
+            Serial.println("     This may cause negative I.");
+            Serial.println("     Possible causes:");
+            Serial.println("     - Thread slipped / not wound evenly");
+            Serial.println("     - Flywheel not starting from rest");
+            Serial.println("     - Mass difference too small");
+            Serial.println("     Continue anyway or Reset to redo.");
+          }
+
+          trialIdx++;
+          if (trialIdx < 3) {
+            Serial.println();
+            Serial.print("Trial "); Serial.print(trialIdx);
+            Serial.print(" done. Now Trial "); Serial.println(trialIdx + 1);
+            state = S_TRIAL_PROMPT;
+          } else {
+            state = S_COMPUTE;
+          }
+        }
+      }
+    }
+  }
+
+  // ── Compute ────────────────────────────────────────────────────
+  else if (state == S_COMPUTE) {
+    state = S_ENTER_AXLE_DIA;   // block re-entry
+
+    float g = 9.81;
+
+    // ── Sort trials by alpha ascending before computing ─────────
+    // Guarantees (alpha_high - alpha_low) is always positive
+    // Simple bubble sort on alpha[], keeping mass[] in sync
+    for (int i = 0; i < 2; i++) {
+      for (int j = 0; j < 2 - i; j++) {
+        if (alpha[j] > alpha[j + 1]) {
+          // swap alpha
+          float ta = alpha[j]; alpha[j] = alpha[j+1]; alpha[j+1] = ta;
+          // swap mass
+          float tm = mass[j];  mass[j]  = mass[j+1];  mass[j+1]  = tm;
+          // swap t_mean
+          float tt = t_mean[j]; t_mean[j] = t_mean[j+1]; t_mean[j+1] = tt;
+          // swap t_run rows
+          for (int k = 0; k < 2; k++) {
+            float tr = t_run[j][k]; t_run[j][k] = t_run[j+1][k]; t_run[j+1][k] = tr;
+          }
+        }
+      }
+    }
+
+    // ── Now alpha[0] < alpha[1] < alpha[2] guaranteed ──────────
+    // All differences positive → I always positive
+    float I_12 = ((mass[1] - mass[0]) * g * r_axle) / (alpha[1] - alpha[0]);
+    float I_23 = ((mass[2] - mass[1]) * g * r_axle) / (alpha[2] - alpha[1]);
+    float I_13 = ((mass[2] - mass[0]) * g * r_axle) / (alpha[2] - alpha[0]);
+    float I_avg = (I_12 + I_23 + I_13) / 3.0;
+
+    float M = (2.0 * I_avg) / (R_wheel * R_wheel);
+
+    // ── Observation table ───────────────────────────────────────
+    Serial.println();
+    bigDivider();
+    Serial.println("        OBSERVATION TABLE");
+    bigDivider();
+    Serial.println("Tr | Mass(g)  | t1(s)  | t2(s)  | tmean  | alpha(rad/s^2)");
+    Serial.println("---|---------|--------|--------|--------|---------------");
+    for (int i = 0; i < 3; i++) {
+      Serial.print(" "); Serial.print(i + 1); Serial.print(" | ");
+      Serial.print(mass[i] * 1000, 1); Serial.print("   | ");
+      Serial.print(t_run[i][0], 3);    Serial.print("  | ");
+      Serial.print(t_run[i][1], 3);    Serial.print("  | ");
+      Serial.print(t_mean[i],   3);    Serial.print("  | ");
+      Serial.println(alpha[i],  5);
+    }
+
+    // ── Pair I values ───────────────────────────────────────────
+    Serial.println();
+    bigDivider();
+    Serial.println("    MOMENT OF INERTIA — 3 PAIRS");
+    bigDivider();
+    Serial.print("I(pair 1-2) = "); Serial.print(I_12, 6); Serial.println(" kg.m^2");
+    Serial.print("I(pair 2-3) = "); Serial.print(I_23, 6); Serial.println(" kg.m^2");
+    Serial.print("I(pair 1-3) = "); Serial.print(I_13, 6); Serial.println(" kg.m^2");
+    Serial.println();
+    Serial.print("I average   = "); Serial.print(I_avg, 6); Serial.println(" kg.m^2");
+
+    // ── Final results ───────────────────────────────────────────
+    Serial.println();
+    bigDivider();
+    Serial.println("           FINAL RESULTS");
+    bigDivider();
+    Serial.print("r (axle)    = "); Serial.print(r_axle  * 100, 4); Serial.println(" cm");
+    Serial.print("R (flywheel)= "); Serial.print(R_wheel * 100, 4); Serial.println(" cm");
+    Serial.println();
+    Serial.print("I = "); Serial.print(I_avg, 6); Serial.println(" kg.m^2");
+    Serial.print("M = "); Serial.print(M,     4); Serial.println(" kg");
+    Serial.println();
+    Serial.println("Formulas:");
+    Serial.println("  alpha = 4*pi*n / t^2");
+    Serial.println("  I = (m_high - m_low)*g*r / (alpha_high - alpha_low)");
+    Serial.println("  M = 2*I / R^2");
+    bigDivider();
+    Serial.println("EXPERIMENT COMPLETE. Reset to run again.");
+    bigDivider();
+
+    drawCount(99);
+  }
+}
